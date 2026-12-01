@@ -1,0 +1,21 @@
+To evaluate how well AI models interpret security telemetry, you will want datasets that pair raw activity logs with ground-truth annotations or narrative writeups explaining the attack chain.
+
+1. Best for Direct LLM Log Interpretation
+
+• CAM-LDS (Cyber Attack Manifestations - Log Data Set). Maintained by the Austrian Institute of Technology (AIT), this repository is specifically designed to evaluate LLM-based interpretation of system logs and security alerts. It pairs multi-host cyber range logs with structured ground-truth descriptions of how attacks manifest. [1] (https://github.com/ait-aecid/attack-manifestations-interpretation)
+• AIT Log Data Set (V2.0 / V2.1). This provides multi-day cyber range captures (Sysmon, auditd, Apache, DNS, Suricata, and VPN logs) with background noise and separate ground-truth label files mapping every malicious event. [1] (https://zenodo.org/records/5789064), [2] (https://data.niaid.nih.gov/resources?id=zenodo_5789063)
+
+2. Best for End-to-End Scenarios & Walkthroughs
+
+• Splunk Boss of the SOC (BOTS) Datasets. These are full-scale enterprise cyber range datasets simulating realistic breaches (ransomware, APTs, web attacks). Because BOTS is widely used in blue-team competitions, hundreds of detailed community writeups and Q&A answer keys exist online to serve as your evaluation rubric. [1] (https://github.com/splunk/botsv1)
+• Splunk Attack Data. A massive repository of raw logs generated inside the Splunk Attack Range. Every log file is mapped to a specific MITRE ATT&CK technique ID and paired with YAML metadata and corresponding Splunk Security Content detection stories that explain the exact attack mechanics. [1] (https://github.com/splunk/attack_data), [2] (https://research.splunk.com/attack_data/)
+
+3. Best for Paired Benign vs. Malicious Triage
+
+• Logtriage Security Log Samples. Contains paired malicious and benign log exports across 50 formats (CrowdStrike, Okta, Sysmon, AWS/GCP, Suricata, etc.). It includes field references and consistent synthetic attacker IPs across logs, making it ideal for testing cross-source correlation and false-positive resistance.
+• NUS ProvCon. Reproduces real cyberattacks from Cyber Threat Intelligence (CTI) reports on a cyber range. It provides raw auditd, Sysmon, Sysdig, and PCAP logs alongside annotated provenance graphs that trace the attack steps. [1] (https://github.com/NUS-Curiosity/provcon), [2] (https://github.com/logtriage-cyber/security-log-samples)
+
+4. Best for Agentic / Active Range Evaluation
+
+• AgentCyberRange (CAGE / PostExploitBench). If you want to test models interactively rather than on static logs, this open-source framework provides enterprise-like cyber ranges and model-call trace collection for evaluating AI agents on web exploitation and post-exploitation chains. [1] (https://github.com/AgentCyberRange)
+
