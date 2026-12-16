@@ -14,7 +14,12 @@
 # - Handles PowerShell version differences for Export-Csv parameters and process username retrieval
 
 try { Clear-Host } catch { }
-$localpath = '.' #update path to a preferred output location
+$localpath = '.' #update path to a preferred output location (removable media or a share keeps the CSV off the suspect machine)
+$outputFile = "$env:COMPUTERNAME-activecomms.csv" #output file name: <COMPUTERNAME>-activecomms.csv
+
+# Footprint controls
+$ResolveProtectedPaths = $true   # in-memory kernel32 lookup of lsass/services/wininit paths; no compiler, no files on disk
+$CheckSignatures       = $true   # Authenticode columns; Windows crypto services do the verification and may update their own caches; set $false to skip
 
 # Detect PowerShell and Windows versions for compatibility
 try {
@@ -42,51 +47,75 @@ function Test-CommandAvailable {
 $HasCim         = (Test-CommandAvailable 'Get-CimInstance') -and $PSVersion -ge 3 -and $WinVersion.Major -ge 6
 $HasWmi         = Test-CommandAvailable 'Get-WmiObject'
 $HasNetCmdlets  = (Test-CommandAvailable 'Get-NetTCPConnection') -and (Test-CommandAvailable 'Get-NetUDPEndpoint')
-$HasAuthenticode = Test-CommandAvailable 'Get-AuthenticodeSignature'
+$HasAuthenticode = $CheckSignatures -and (Test-CommandAvailable 'Get-AuthenticodeSignature')
 
 # Native image-path lookup for protected processes (lsass, services, wininit, ...).
 # Get-Process and WMI cannot read their paths, but QueryFullProcessImageName only needs
 # PROCESS_QUERY_LIMITED_INFORMATION (Windows Vista and later).
+# The three kernel32 calls are declared in a dynamic assembly that exists only in this process's memory:
+# no compiler is launched and nothing is written to disk (Add-Type would do both).
+$NativeKernel32 = $null
 $HasNativePath = $false
-if ($WinVersion.Major -ge 6 -and (Test-CommandAvailable 'Add-Type')) {
+if ($ResolveProtectedPaths -and $WinVersion.Major -ge 6) {
     try {
-        Add-Type -ErrorAction Stop -TypeDefinition @"
-using System;
-using System.Text;
-using System.Runtime.InteropServices;
-
-public static class CbtNative
-{
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern bool QueryFullProcessImageName(IntPtr handle, uint flags, StringBuilder name, ref uint size);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr handle);
-
-    public static string GetImagePath(uint pid)
-    {
-        IntPtr handle = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
-        if (handle == IntPtr.Zero) { return ""; }
-        try
-        {
-            StringBuilder name = new StringBuilder(32768);
-            uint size = (uint)name.Capacity;
-            if (QueryFullProcessImageName(handle, 0, name, ref size)) { return name.ToString(0, (int)size); }
-            return "";
+        $asmName = New-Object System.Reflection.AssemblyName('CbtNativeInMemory')
+        $runOnly = [System.Reflection.Emit.AssemblyBuilderAccess]::Run
+        $defineStatic = [System.Reflection.Emit.AssemblyBuilder].GetMethod('DefineDynamicAssembly',
+            [Type[]]@([System.Reflection.AssemblyName], [System.Reflection.Emit.AssemblyBuilderAccess]))
+        if ($defineStatic) {
+            $asmBuilder = [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($asmName, $runOnly)   # .NET 4.5+ / .NET Core
+        } else {
+            $asmBuilder = [System.AppDomain]::CurrentDomain.DefineDynamicAssembly($asmName, $runOnly)           # .NET 2.0 - 4.0
         }
-        finally
-        {
-            CloseHandle(handle);
+        $moduleBuilder = $asmBuilder.DefineDynamicModule('CbtNativeInMemory')
+        $typeBuilder   = $moduleBuilder.DefineType('CbtNativeInMemory.Kernel32',
+            [System.Reflection.TypeAttributes]'Public, Class')
+
+        $methodAttrs = [System.Reflection.MethodAttributes]'Public, Static, PinvokeImpl, HideBySig'
+        $managedConv = [System.Reflection.CallingConventions]::Standard
+        $nativeConv  = [System.Runtime.InteropServices.CallingConvention]::Winapi
+        $unicode     = [System.Runtime.InteropServices.CharSet]::Unicode
+        $preserveSig = [System.Reflection.MethodImplAttributes]::PreserveSig
+
+        $signatures = @(
+            @{ Name = 'OpenProcess'; Entry = 'OpenProcess'; Returns = [IntPtr];
+               Params = [Type[]]@([UInt32], [Boolean], [UInt32]) },
+            @{ Name = 'QueryFullProcessImageName'; Entry = 'QueryFullProcessImageNameW'; Returns = [Boolean];
+               Params = [Type[]]@([IntPtr], [UInt32], [System.Text.StringBuilder], [UInt32].MakeByRefType()) },
+            @{ Name = 'CloseHandle'; Entry = 'CloseHandle'; Returns = [Boolean];
+               Params = [Type[]]@([IntPtr]) }
+        )
+        foreach ($sig in $signatures) {
+            $method = $typeBuilder.DefinePInvokeMethod($sig.Name, 'kernel32.dll', $sig.Entry, $methodAttrs,
+                $managedConv, $sig.Returns, $sig.Params, $nativeConv, $unicode)
+            $method.SetImplementationFlags(($method.GetMethodImplementationFlags() -bor $preserveSig))
         }
-    }
-}
-"@
+
+        $NativeKernel32 = $typeBuilder.CreateType()
         $HasNativePath = $true
     } catch {
         Write-Warning "Native path lookup unavailable; protected processes will have blank paths: $($_.Exception.Message)"
+    }
+}
+
+function Get-NativeImagePath {
+    param($ProcessId)
+
+    if (-not $HasNativePath) { return "" }
+    $handle = [IntPtr]::Zero
+    try {
+        $handle = $NativeKernel32::OpenProcess([uint32]0x1000, $false, [uint32]$ProcessId)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if ($handle -eq [IntPtr]::Zero) { return "" }
+        $buffer = New-Object System.Text.StringBuilder 32768
+        [uint32]$size = $buffer.Capacity
+        if ($NativeKernel32::QueryFullProcessImageName($handle, [uint32]0, $buffer, [ref]$size)) {
+            return $buffer.ToString(0, [int]$size)
+        }
+        return ""
+    } catch {
+        return ""
+    } finally {
+        if ($handle -ne [IntPtr]::Zero) { try { [void]$NativeKernel32::CloseHandle($handle) } catch { } }
     }
 }
 
@@ -348,7 +377,7 @@ function Get-ProcessPathById {
     # Last resort for protected processes. Only used for PIDs that were running when the caches were built.
     if (-not $path -and $HasNativePath -and ($p -or (Get-CachedWMIProcess $ProcessId))) {
         try {
-            $native = [CbtNative]::GetImagePath([uint32]$ProcessId)
+            $native = Get-NativeImagePath $ProcessId
             if ($native -and [System.IO.Path]::IsPathRooted($native)) { $path = $native }
         } catch { }
     }
@@ -622,7 +651,7 @@ $filteredReport = @($combinedReport |
 
 # Resolve the output folder so the final message shows exactly where the file went
 try { $localpath = (Resolve-Path -LiteralPath $localpath -ErrorAction Stop).ProviderPath } catch { }
-$csvPath = Join-Path $localpath "$env:COMPUTERNAME-activecomms.csv"
+$csvPath = Join-Path $localpath $outputFile
 
 if ($filteredReport.Count -eq 0) {
     Write-Warning "No connections were collected ($($allConnections.Count) raw connections, $($Processes.Count) processes cached). Nothing written to $csvPath"
@@ -647,7 +676,8 @@ if ($filteredReport.Count -eq 0) {
         # Fallback: write to a new file without advanced parameters
         # (covers -Append failing because an older CSV has different columns)
         try {
-            $csvPath = Join-Path $localpath ("$env:COMPUTERNAME-activecomms-{0}.csv" -f $AuditDate)
+            $fallbackFile = [System.IO.Path]::GetFileNameWithoutExtension($outputFile) + "-$AuditDate" + [System.IO.Path]::GetExtension($outputFile)
+            $csvPath = Join-Path $localpath $fallbackFile
             $filteredReport | Export-Csv -Path $csvPath -NoTypeInformation -ErrorAction Stop
             $exported = $true
         } catch {
