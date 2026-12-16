@@ -42,6 +42,53 @@ function Test-CommandAvailable {
 $HasCim         = (Test-CommandAvailable 'Get-CimInstance') -and $PSVersion -ge 3 -and $WinVersion.Major -ge 6
 $HasWmi         = Test-CommandAvailable 'Get-WmiObject'
 $HasNetCmdlets  = (Test-CommandAvailable 'Get-NetTCPConnection') -and (Test-CommandAvailable 'Get-NetUDPEndpoint')
+$HasAuthenticode = Test-CommandAvailable 'Get-AuthenticodeSignature'
+
+# Native image-path lookup for protected processes (lsass, services, wininit, ...).
+# Get-Process and WMI cannot read their paths, but QueryFullProcessImageName only needs
+# PROCESS_QUERY_LIMITED_INFORMATION (Windows Vista and later).
+$HasNativePath = $false
+if ($WinVersion.Major -ge 6 -and (Test-CommandAvailable 'Add-Type')) {
+    try {
+        Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public static class CbtNative
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr handle, uint flags, StringBuilder name, ref uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static string GetImagePath(uint pid)
+    {
+        IntPtr handle = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+        if (handle == IntPtr.Zero) { return ""; }
+        try
+        {
+            StringBuilder name = new StringBuilder(32768);
+            uint size = (uint)name.Capacity;
+            if (QueryFullProcessImageName(handle, 0, name, ref size)) { return name.ToString(0, (int)size); }
+            return "";
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+}
+"@
+        $HasNativePath = $true
+    } catch {
+        Write-Warning "Native path lookup unavailable; protected processes will have blank paths: $($_.Exception.Message)"
+    }
+}
 
 # Epoch conversion that does not depend on Get-Date -UFormat or the current locale
 $Epoch = New-Object System.DateTime(1970, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
@@ -241,11 +288,36 @@ function Get-CachedWMIProcess {
     return $null
 }
 
-function Get-CachedService {
+# Every service hosted in a process, sorted by name so all the Service* columns list them in the same order
+function Get-ServicesById {
     param($ProcessId)
     $key = "$ProcessId"
-    if ($Services.ContainsKey($key)) { return @($Services[$key])[0] }
-    return $null
+    if ($key -eq '0' -or $key -eq '') { return @() }   # PID 0 groups every stopped service
+    if ($Services.ContainsKey($key)) { return @($Services[$key] | Sort-Object Name) }
+    return @()
+}
+
+# Joins one value per service with "; ", keeping blanks so positions line up across columns.
+# Returns an empty string when every value is blank.
+function Join-Aligned {
+    param($Values)
+    $list = @($Values)
+    if (-not ($list | Where-Object { $_ })) { return "" }
+    return ($list -join '; ')
+}
+
+function Get-ServiceNamesById {
+    param($ProcessId)
+    $names = @()
+    foreach ($svc in @(Get-ServicesById $ProcessId)) { $names += "$($svc.Name)" }
+    return (Join-Aligned $names)
+}
+
+function Get-ServiceStartTypesById {
+    param($ProcessId)
+    $modes = @()
+    foreach ($svc in @(Get-ServicesById $ProcessId)) { $modes += "$($svc.StartMode)" }
+    return (Join-Aligned $modes)
 }
 
 function Get-ProcessNameById {
@@ -255,14 +327,34 @@ function Get-ProcessNameById {
     return ""
 }
 
+$PathCache = @{}
 function Get-ProcessPathById {
     param($ProcessId)
+
+    $key = "$ProcessId"
+    if ($key -eq '') { return "" }
+    if ($PathCache.ContainsKey($key)) { return $PathCache[$key] }
+
+    $path = ""
     $p = Get-CachedProcess $ProcessId
-    if ($p -and $p.Path) { return $p.Path }
-    # Get-Process cannot read the path of some protected processes; WMI often can
-    $w = Get-CachedWMIProcess $ProcessId
-    if ($w -and $w.ExecutablePath) { return $w.ExecutablePath }
-    return ""
+    if ($p -and $p.Path) {
+        $path = "$($p.Path)"
+    } else {
+        # Get-Process cannot read the path of some protected processes; WMI sometimes can
+        $w = Get-CachedWMIProcess $ProcessId
+        if ($w -and $w.ExecutablePath) { $path = "$($w.ExecutablePath)" }
+    }
+
+    # Last resort for protected processes. Only used for PIDs that were running when the caches were built.
+    if (-not $path -and $HasNativePath -and ($p -or (Get-CachedWMIProcess $ProcessId))) {
+        try {
+            $native = [CbtNative]::GetImagePath([uint32]$ProcessId)
+            if ($native -and [System.IO.Path]::IsPathRooted($native)) { $path = $native }
+        } catch { }
+    }
+
+    $PathCache[$key] = $path
+    return $path
 }
 
 function Get-ProcessCommandLineById {
@@ -277,6 +369,97 @@ function Get-ParentIdById {
     $w = Get-CachedWMIProcess $ProcessId
     if ($w) { return $w.ParentProcessId }
     return ""
+}
+
+function Get-ProcessStartById {
+    param($ProcessId)
+    try {
+        $w = Get-CachedWMIProcess $ProcessId
+        if (-not $w) { return $null }
+        $created = $w.CreationDate
+        if ($created -is [datetime]) { return $created }                 # CIM instance
+        if ($created) { return [System.Management.ManagementDateTimeConverter]::ToDateTime("$created") }   # WMI string
+    } catch { }
+    return $null
+}
+
+# Windows keeps a process's recorded parent PID after the parent exits, and the PID can be reused.
+# A parent is only genuine if it is still running and started no later than the child.
+#   Running    - parent is running and started before the child
+#   Exited     - no running process has the recorded parent PID
+#   PIDReused  - the PID now belongs to a process that started after the child (not the real parent)
+#   Unverified - parent is running but a start time was unavailable for the comparison
+$ParentStatusCache = @{}
+function Get-ParentStatusById {
+    param($ProcessId)
+
+    $key = "$ProcessId"
+    if ($ParentStatusCache.ContainsKey($key)) { return $ParentStatusCache[$key] }
+
+    $status = ""
+    $w = Get-CachedWMIProcess $ProcessId
+    if ($w) {
+        $ppid = $w.ParentProcessId
+        if (-not (Get-CachedWMIProcess $ppid)) {
+            $status = "Exited"
+        } else {
+            $childStart  = Get-ProcessStartById $ProcessId
+            $parentStart = Get-ProcessStartById $ppid
+            if (-not $childStart -or -not $parentStart) {
+                $status = "Unverified"
+            } elseif ($parentStart -le $childStart) {
+                $status = "Running"
+            } else {
+                $status = "PIDReused"
+            }
+        }
+    }
+
+    $ParentStatusCache[$key] = $status
+    return $status
+}
+
+# Parent PID to use for the Parent* detail columns: blank when the recorded PID is not the real parent
+function Get-ValidParentIdById {
+    param($ProcessId)
+    $status = Get-ParentStatusById $ProcessId
+    if ($status -eq 'Running' -or $status -eq 'Unverified') { return (Get-ParentIdById $ProcessId) }
+    return ""
+}
+
+# Authenticode status and signer, cached per file
+$SignatureCache = @{}
+function Get-CachedSignature {
+    param([string]$Path)
+
+    $empty = @{ Status = ""; Signer = "" }
+    if (-not $Path -or -not $HasAuthenticode) { return $empty }
+    if ($SignatureCache.ContainsKey($Path)) { return $SignatureCache[$Path] }
+
+    $result = @{ Status = ""; Signer = "" }
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            if ($sig) {
+                $result.Status = "$($sig.Status)"
+                if ($sig.SignerCertificate) {
+                    $subject = "$($sig.SignerCertificate.Subject)"
+                    if ($subject -match 'CN="([^"]+)"') {
+                        $result.Signer = $matches[1]
+                    } elseif ($subject -match 'CN=([^,]+)') {
+                        $result.Signer = $matches[1].Trim()
+                    } else {
+                        $result.Signer = $subject
+                    }
+                }
+            }
+        }
+    } catch {
+        $result.Status = "Error"
+    }
+
+    $SignatureCache[$Path] = $result
+    return $result
 }
 
 $UserNameCache = @{}
@@ -345,7 +528,7 @@ function Get-ServiceDllPath {
     return $dll
 }
 
-# All distinct ServiceDll paths for every service hosted in a process (a shared svchost can host several)
+# One ServiceDll entry per hosted service, in the same order as ServiceName (blank where a service has none)
 $ServiceDllsByPid = @{}
 function Get-ServiceDllsById {
     param($ProcessId)
@@ -355,11 +538,8 @@ function Get-ServiceDllsById {
     if ($ServiceDllsByPid.ContainsKey($key)) { return $ServiceDllsByPid[$key] }
 
     $paths = @()
-    if ($Services.ContainsKey($key)) {
-        foreach ($svc in @($Services[$key])) {
-            $dll = Get-ServiceDllPath $svc.Name
-            if ($dll -and ($paths -notcontains $dll)) { $paths += $dll }
-        }
+    foreach ($svc in @(Get-ServicesById $ProcessId)) {
+        $paths += "$(Get-ServiceDllPath $svc.Name)"
     }
 
     $ServiceDllsByPid[$key] = $paths
@@ -374,7 +554,17 @@ function Get-ServiceDllHashesById {
     foreach ($dll in @(Get-ServiceDllsById $ProcessId)) {
         $hashes += (Get-CachedFileHash -Path $dll -Algorithm $Algorithm)
     }
-    return ($hashes -join '; ')
+    return (Join-Aligned $hashes)
+}
+
+function Get-ServiceDllSignaturesById {
+    param($ProcessId)
+
+    $statuses = @()
+    foreach ($dll in @(Get-ServiceDllsById $ProcessId)) {
+        $statuses += "$((Get-CachedSignature $dll).Status)"
+    }
+    return (Join-Aligned $statuses)
 }
 
 function Get-ConnectionReport($connections) {
@@ -387,19 +577,23 @@ function Get-ConnectionReport($connections) {
         @{Name='UserName';Expression={Get-ProcessUserName $_.OwningProcess}},
         @{Name='UserSID';Expression={Get-ProcessUserSid $_.OwningProcess}},
         @{Name='ParentPID';Expression={Get-ParentIdById $_.OwningProcess}},
-        @{Name='ParentProcess';Expression={Get-ProcessNameById (Get-ParentIdById $_.OwningProcess)}},
-        @{Name='ParentPath';Expression={Get-ProcessPathById (Get-ParentIdById $_.OwningProcess)}},
-        @{Name='ParentSHA1';Expression={Get-CachedFileHash -Path (Get-ProcessPathById (Get-ParentIdById $_.OwningProcess)) -Algorithm 'SHA1'}},
-        @{Name='ParentMD5';Expression={Get-CachedFileHash -Path (Get-ProcessPathById (Get-ParentIdById $_.OwningProcess)) -Algorithm 'MD5'}},
-        @{Name='ParentCommandLine';Expression={Get-ProcessCommandLineById (Get-ParentIdById $_.OwningProcess)}},
-        @{Name='ServiceName';Expression={$svc = Get-CachedService $_.OwningProcess; if ($svc) { $svc.Name } else { "" }}},
-        @{Name='ServiceStartType';Expression={$svc = Get-CachedService $_.OwningProcess; if ($svc) { $svc.StartMode } else { "" }}},
-        @{Name='ServiceDLL';Expression={@(Get-ServiceDllsById $_.OwningProcess) -join '; '}},
+        @{Name='ParentStatus';Expression={Get-ParentStatusById $_.OwningProcess}},
+        @{Name='ParentProcess';Expression={Get-ProcessNameById (Get-ValidParentIdById $_.OwningProcess)}},
+        @{Name='ParentPath';Expression={Get-ProcessPathById (Get-ValidParentIdById $_.OwningProcess)}},
+        @{Name='ParentSHA1';Expression={Get-CachedFileHash -Path (Get-ProcessPathById (Get-ValidParentIdById $_.OwningProcess)) -Algorithm 'SHA1'}},
+        @{Name='ParentMD5';Expression={Get-CachedFileHash -Path (Get-ProcessPathById (Get-ValidParentIdById $_.OwningProcess)) -Algorithm 'MD5'}},
+        @{Name='ParentCommandLine';Expression={Get-ProcessCommandLineById (Get-ValidParentIdById $_.OwningProcess)}},
+        @{Name='ServiceName';Expression={Get-ServiceNamesById $_.OwningProcess}},
+        @{Name='ServiceStartType';Expression={Get-ServiceStartTypesById $_.OwningProcess}},
+        @{Name='ServiceDLL';Expression={Join-Aligned @(Get-ServiceDllsById $_.OwningProcess)}},
         @{Name='ServiceDLLSHA1';Expression={Get-ServiceDllHashesById $_.OwningProcess 'SHA1'}},
         @{Name='ServiceDLLMD5';Expression={Get-ServiceDllHashesById $_.OwningProcess 'MD5'}},
+        @{Name='ServiceDLLSignature';Expression={Get-ServiceDllSignaturesById $_.OwningProcess}},
         @{Name='Path';Expression={Get-ProcessPathById $_.OwningProcess}},
         @{Name='ProcessSHA1';Expression={Get-CachedFileHash -Path (Get-ProcessPathById $_.OwningProcess) -Algorithm 'SHA1'}},
         @{Name='ProcessMD5';Expression={Get-CachedFileHash -Path (Get-ProcessPathById $_.OwningProcess) -Algorithm 'MD5'}},
+        @{Name='ProcessSignature';Expression={(Get-CachedSignature (Get-ProcessPathById $_.OwningProcess)).Status}},
+        @{Name='ProcessSigner';Expression={(Get-CachedSignature (Get-ProcessPathById $_.OwningProcess)).Signer}},
         @{Name='CommandLine';Expression={Get-ProcessCommandLineById $_.OwningProcess}},
         @{Name='Connected';Expression={ConvertTo-UnixTime $_.CreationTime}}
 }
@@ -408,13 +602,23 @@ function Get-ConnectionReport($connections) {
 $allConnections = @(Get-CompatibleNetworkConnections)
 
 # Generate the report
-$combinedReport = Get-ConnectionReport $allConnections
+$combinedReport = @(Get-ConnectionReport $allConnections)
+
+# Every outbound TCP connection is reported twice: a Bound row (local port reserved, no remote) and
+# the Established row that uses it. Drop a Bound row only when the same PID and local port also
+# appears in another state; an unpaired Bound row (port held but not in use) is kept.
+$liveTcp = @{}
+$combinedReport | Where-Object { $_.Protocol -eq 'TCP' -and $_.State -ne 'Bound' } |
+    ForEach-Object { $liveTcp["$($_.PID)|$($_.LocalPort)"] = $true }
+$combinedReport = @($combinedReport | Where-Object {
+    $_.Protocol -ne 'TCP' -or $_.State -ne 'Bound' -or -not $liveTcp.ContainsKey("$($_.PID)|$($_.LocalPort)")
+})
 
 # Export results with backwards compatibility
 $filteredReport = @($combinedReport |
     Where-Object { $_.Process -ne 'Idle' -and $_.Process -ne '' } |
-    Select-Object Computername, AuditDate, Protocol, UserName, UserSID, PID, ParentPID, ParentProcess, ParentPath, ParentSHA1, ParentMD5, ParentCommandLine, Process, ServiceName, Path,
-        ServiceStartType, ServiceDLL, ServiceDLLSHA1, ServiceDLLMD5, ProcessSHA1, ProcessMD5, CommandLine, Connected, State, LocalAddress, LocalPort, RemoteAddress, RemotePort)
+    Select-Object Computername, AuditDate, Protocol, UserName, UserSID, PID, ParentPID, ParentStatus, ParentProcess, ParentPath, ParentSHA1, ParentMD5, ParentCommandLine, Process, ServiceName, Path,
+        ServiceStartType, ServiceDLL, ServiceDLLSHA1, ServiceDLLMD5, ServiceDLLSignature, ProcessSHA1, ProcessMD5, ProcessSignature, ProcessSigner, CommandLine, Connected, State, LocalAddress, LocalPort, RemoteAddress, RemotePort)
 
 # Resolve the output folder so the final message shows exactly where the file went
 try { $localpath = (Resolve-Path -LiteralPath $localpath -ErrorAction Stop).ProviderPath } catch { }
